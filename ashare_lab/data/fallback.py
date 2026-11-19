@@ -199,8 +199,8 @@ def _fetch_symbol(
                 }
             )
             if index:
-                # An index has no corporate actions, so its basis is the price
-                # itself. Stocks get theirs from _to_store_basis instead.
+                # Raw index points carry no corporate-action factor. The backfill
+                # caller applies the existing store normalization before writing.
                 rows[-1]["factor"] = 1.0
         except (ValueError, TypeError) as exc:
             log.debug("skipping %s %s: parse error %s", symbol, date_, exc)
@@ -958,10 +958,36 @@ def backfill_stale_indexes(
         log.warning("index backfill: no rows returned for %s", sorted(stale))
         return []
 
+    # An index has no corporate actions, but the package still normalizes its
+    # prices. Keep that fixed scale instead of appending raw index points.
+    anchored = {}
+    for symbol, frame in data.items():
+        if symbol not in stale:
+            raise ValueError(f"{symbol}: unexpected index in backfill response")
+        state = last_state(root, symbol)
+        if state is None:
+            raise ValueError(f"{symbol}: no stored close/factor to anchor index prices")
+        prev, stored_date = state
+        fresh = frame.loc[frame["date"] > stored_date].copy()
+        if fresh.empty:
+            continue
+        # Membership metadata can lag a completed bin write. The reverse
+        # means we are missing the advertised anchor, so do not guess.
+        if stored_date < stale[symbol]:
+            raise ValueError(
+                f"{symbol}: stored price date {stored_date} precedes {stale[symbol]}"
+            )
+        for field in ("open", "high", "low", "close"):
+            fresh[field] = fresh[field] * prev.factor
+        fresh["factor"] = prev.factor
+        anchored[symbol] = fresh
+    if not anchored:
+        return []
+
     with tempfile.TemporaryDirectory(prefix="ashare_index_") as tmp:
         csv_dir = Path(tmp)
-        _write_csvs(data, csv_dir)
+        _write_csvs(anchored, csv_dir)
         _dump_bin_update(csv_dir, root)
-    filled = sorted(data)
+    filled = sorted(anchored)
     log.info("index backfill: wrote %s", filled)
     return filled

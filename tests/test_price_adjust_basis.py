@@ -60,6 +60,139 @@ def _row(open_, high, low, close, pre_close):
     )
 
 
+@pytest.mark.parametrize("factor", [0.0010101208, 0.5, 1.0])
+def test_index_backfill_preserves_the_stored_price_scale(tmp_path, monkeypatch, factor):
+    from ashare_lab.data.fallback import backfill_stale_indexes
+
+    root = _provider(tmp_path, {"SH000852": (6505.3462 * factor, factor)}, ["2026-11-06"])
+    for field in ("open", "high", "low"):
+        _write_bin(root / "features/sh000852" / f"{field}.day.bin", 0, [6505.3462 * factor])
+    _write_bin(root / "features/sh000852/volume.day.bin", 0, [90.0])
+    before = {p.name: p.read_bytes() for p in (root / "features/sh000852").glob("*.bin")}
+    (root / "instruments").mkdir()
+    (root / "instruments/all.txt").write_text("SH000852\t2005-01-04\t2026-11-06\n")
+    rows = pd.DataFrame([
+        {"date": "2026-11-09", "open": 6580.1660, "high": 6612.0239,
+         "low": 6499.7427, "close": 6499.7427, "volume": 100.0,
+         "factor": 1.0, "change": -0.00086135},
+        {"date": "2026-11-10", "open": 6590.4023, "high": 6625.5225,
+         "low": 6560.5874, "close": 6579.3560, "volume": 110.0,
+         "factor": 1.0, "change": 0.01224862},
+    ])
+    def fetch(symbols, start, end, session_size, *, index):
+        assert (symbols, start, end, session_size, index) == (
+            ["SH000852"], "2026-11-07", "2026-11-10", 1, True
+        )
+        return {"SH000852": rows}
+
+    monkeypatch.setattr("ashare_lab.data.fallback._fetch_all_with_deadline", fetch)
+
+    assert backfill_stale_indexes("2026-11-10", root) == ["SH000852"]
+
+    from ashare_lab.data.store_state import read_field
+
+    for field in ("open", "high", "low", "close"):
+        stored = read_field(root, "SH000852", field)
+        assert stored is not None
+        _, values = stored
+        assert values == pytest.approx(
+            [6505.3462 * factor, *(rows[field].to_numpy() * factor)], rel=2e-7
+        )
+    stored = read_field(root, "SH000852", "factor")
+    assert stored is not None
+    assert stored[1] == pytest.approx([factor] * 3, rel=2e-7)
+    volumes = read_field(root, "SH000852", "volume")
+    assert volumes is not None
+    assert volumes[1] == pytest.approx([90.0, 100.0, 110.0])
+    for name, original in before.items():
+        assert (root / "features/sh000852" / name).read_bytes().startswith(original)
+    stored = read_field(root, "SH000852", "close")
+    assert stored is not None
+    closes = stored[1]
+    assert closes[-2] / closes[-3] - 1 == pytest.approx(-0.00086135, abs=2e-7)
+
+
+def test_index_backfill_continues_when_end_date_metadata_lags(tmp_path, monkeypatch):
+    from ashare_lab.data.fallback import backfill_stale_indexes
+    from ashare_lab.data.store_state import last_state, read_field
+
+    root = _provider(tmp_path, {"SH000852": (6.5, 0.001)}, ["2026-11-06"])
+    dates = root / "calendars/day.txt"
+    dates.write_text("2026-11-06\n2026-11-09\n2026-11-10\n", encoding="utf-8")
+    (root / "instruments").mkdir()
+    metadata = "SH000852\t2005-01-04\t2026-11-06\nSZ000001\t2005-01-04\t2026-11-10\n"
+    (root / "instruments/all.txt").write_text(metadata, encoding="utf-8")
+    rows = _row(6500, 6500, 6500, 6500, 6500)
+    rows["date"] = "2026-11-09"
+    more = _row(6600, 6600, 6600, 6600, 6500)
+    more["date"] = "2026-11-10"
+    answers = iter([rows, pd.concat([rows, more], ignore_index=True)])
+    calls = []
+
+    def fetch(symbols, start, end, session_size, *, index):
+        calls.append((symbols, start, end, session_size, index))
+        return {"SH000852": next(answers)}
+
+    monkeypatch.setattr("ashare_lab.data.fallback._fetch_all_with_deadline", fetch)
+
+    assert backfill_stale_indexes("2026-11-09", root) == ["SH000852"]
+    assert (root / "instruments/all.txt").read_text(encoding="utf-8") == metadata
+    first = last_state(root, "SH000852")
+    assert first is not None
+    assert first[1] == "2026-11-09"
+
+    assert backfill_stale_indexes("2026-11-10", root) == ["SH000852"]
+    assert (root / "instruments/all.txt").read_text(encoding="utf-8") == metadata
+    assert calls == [
+        (["SH000852"], "2026-11-07", "2026-11-09", 1, True),
+        (["SH000852"], "2026-11-07", "2026-11-10", 1, True),
+    ]
+    latest = last_state(root, "SH000852")
+    closes = read_field(root, "SH000852", "close")
+    factors = read_field(root, "SH000852", "factor")
+    assert latest is not None and closes is not None and factors is not None
+    assert latest[1] == "2026-11-10"
+    assert closes[1] == pytest.approx([6.5, 6.5, 6.6])
+    assert factors[1] == pytest.approx([0.001] * 3)
+
+
+def test_index_backfill_refuses_unanchored_prices_before_writing(tmp_path, monkeypatch):
+    from ashare_lab.data.fallback import backfill_stale_indexes
+
+    root = tmp_path / "cn_data"
+    (root / "instruments").mkdir(parents=True)
+    (root / "instruments/all.txt").write_text("SH000852\t2005-01-04\t2026-11-06\n")
+    monkeypatch.setattr("ashare_lab.data.fallback._fetch_all_with_deadline",
+                        lambda *a, **kw: {"SH000852": _row(1, 1, 1, 1, 1)})
+    monkeypatch.setattr("ashare_lab.data.fallback._dump_bin_update",
+                        lambda *a, **kw: pytest.fail("wrote unanchored prices"))
+    with pytest.raises(ValueError, match="SH000852: no stored close/factor"):
+        backfill_stale_indexes("2026-11-10", root)
+
+
+@pytest.mark.parametrize("case", ["unexpected", "stale-date", "old-rows"])
+def test_index_backfill_checks_the_anchor_before_writing(tmp_path, monkeypatch, case):
+    from ashare_lab.data.fallback import backfill_stale_indexes
+
+    root = _provider(tmp_path, {"SH000852": (6.5, 0.001)}, ["2026-11-05", "2026-11-06"])
+    (root / "instruments").mkdir()
+    end = "2026-11-06" if case == "stale-date" else "2026-11-05"
+    (root / "instruments/all.txt").write_text(f"SH000852\t2005-01-04\t{end}\n")
+    rows = _row(6500, 6500, 6500, 6500, 6500)
+    rows["date"] = "2026-11-05" if case == "old-rows" else "2026-11-09"
+    symbol = "SH000300" if case == "unexpected" else "SH000852"
+    monkeypatch.setattr("ashare_lab.data.fallback._fetch_all_with_deadline",
+                        lambda *a, **kw: {symbol: rows})
+    monkeypatch.setattr("ashare_lab.data.fallback._dump_bin_update",
+                        lambda *a, **kw: pytest.fail("wrote invalid backfill"))
+    if case == "old-rows":
+        assert backfill_stale_indexes("2026-11-10", root) == []
+    else:
+        message = "unexpected index" if case == "unexpected" else "stored price date"
+        with pytest.raises(ValueError, match=message):
+            backfill_stale_indexes("2026-11-10", root)
+
+
 # --- the arithmetic ---------------------------------------------------------
 
 

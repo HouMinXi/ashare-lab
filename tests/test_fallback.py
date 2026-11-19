@@ -1060,34 +1060,56 @@ class TestInstrumentEndDates:
 class TestBackfillStaleIndexes:
     """An index only refreshes on a full package swap, so it falls behind."""
 
-    def _write_instruments(self, root, end_dates):
+    def _write_instruments(self, root, end_dates, *, factor=1.0):
         (root / "instruments").mkdir(parents=True, exist_ok=True)
         body = "".join(f"{s}\t2005-01-04\t{d}\n" for s, d in end_dates.items())
         (root / "instruments" / "all.txt").write_text(body)
+        (root / "calendars").mkdir(exist_ok=True)
+        dates = sorted(set(end_dates.values()))
+        (root / "calendars/day.txt").write_text("\n".join(dates) + "\n")
+        for symbol, date in end_dates.items():
+            directory = root / "features" / symbol.lower()
+            directory.mkdir(parents=True)
+            for field in ("close", "factor"):
+                (directory / f"{field}.day.bin").write_bytes(
+                    struct.pack("<ff", float(dates.index(date)), factor)
+                )
 
     def _frame(self, date):
         return pd.DataFrame(
             [[date, 1.0, 1.0, 1.0, 1.0, 100.0, 1.0, 0.0]], columns=list(_CSV_COLUMNS)
         )
 
-    def test_fills_index_that_lags_behind(self):
+    @pytest.mark.parametrize("factor", [0.001, 1.0])
+    def test_fills_index_that_lags_behind(self, factor):
         from ashare_lab.data.fallback import backfill_stale_indexes
+
+        written = []
+
+        def capture(csv_dir, provider_uri):
+            written.append(pd.read_csv(csv_dir / "SH000852.csv"))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self._write_instruments(
-                root, {"SH000852": "2026-10-08", "SZ000001": "2026-10-26"}
+                root, {"SH000852": "2026-10-08", "SZ000001": "2026-10-26"},
+                factor=factor,
             )
             with patch(
                 "ashare_lab.data.fallback._fetch_all",
                 return_value={"SH000852": self._frame("2026-10-09")},
             ) as fetch, patch(
-                "ashare_lab.data.fallback._dump_bin_update"
+                "ashare_lab.data.fallback._dump_bin_update", side_effect=capture
             ) as dump:
                 filled = backfill_stale_indexes("2026-10-26", provider_uri=root)
 
         assert filled == ["SH000852"]
-        assert dump.called
+        assert len(written) == 1
+        assert written[0][["open", "high", "low", "close", "factor"]].values.tolist() == [
+            pytest.approx([factor] * 5)
+        ]
+        assert written[0]["volume"].tolist() == [100.0]
+        dump.assert_called_once()
         args, kwargs = fetch.call_args
         assert list(args[0]) == ["SH000852"], "only the lagging index is fetched"
         assert args[1] == "2026-10-09", "starts the day after the stored end date"
