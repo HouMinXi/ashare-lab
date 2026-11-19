@@ -438,3 +438,30 @@ class TestCsi300Reference:
         # Note fields must be prefixed with REFERENCE TRACK.
         assert v["note"].startswith(f"REFERENCE TRACK ({ref_universe})")
         assert vc["note"].startswith(f"REFERENCE TRACK ({ref_universe})")
+
+
+@pytest.mark.parametrize("stage", ["run_slippage_sensitivity", "run_control_track", "run_csi300_reference"])
+def test_supplementary_does_not_swallow_verification_hold(tmp_path, monkeypatch, stage):
+    import ashare_lab.research.supplementary as supplementary
+    from ashare_lab.research.metrics import BacktestVerificationRequired
+
+    _write_verdict_json(tmp_path)
+    original = (tmp_path / "verdict.json").read_bytes()
+    reached = []
+
+    def step(name):
+        def invoke(*args):
+            reached.append(name)
+            if name == stage:
+                raise BacktestVerificationRequired("portfolio daily return; verification required")
+        return invoke
+
+    monkeypatch.setattr(supplementary, "finalize_artifacts", lambda *args: None)
+    monkeypatch.setattr(supplementary, "write_feature_importance", lambda *args: None)
+    stages = ["run_slippage_sensitivity", "run_control_track", "run_csi300_reference"]
+    for name in stages:
+        monkeypatch.setattr(supplementary, name, step(name))
+    with pytest.raises(BacktestVerificationRequired, match="verification required"):
+        supplementary.run_all_supplementary([], tmp_path)
+    assert reached == stages[:stages.index(stage) + 1]
+    assert (tmp_path / "verdict.json").read_bytes() == original

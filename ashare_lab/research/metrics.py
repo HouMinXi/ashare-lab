@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import math
 import numbers
+from typing import cast
 
 import pandas as pd
 from scipy.stats import spearmanr
@@ -102,6 +103,65 @@ def compute_max_drawdown(portfolio_df: pd.DataFrame) -> float:
     return float(drawdown.min())
 
 
+# Provisional verification threshold, not a market bound or stop-loss rule.
+_DAILY_RETURN_REVIEW_THRESHOLD = 0.30
+_DAILY_RETURN_BOUNDARY_TOLERANCE = 1e-12
+
+
+class BacktestDataError(ValueError):
+    """Unusable or unverified inputs must not produce evaluation credit."""
+
+
+class BacktestVerificationRequired(BacktestDataError):
+    """Pause evaluation until a suspicious daily observation is verified."""
+
+
+def _check_daily_return_moves(returns: pd.Series, source: str) -> None:
+    for date, value in returns.items():
+        magnitude = abs(value)
+        if magnitude > _DAILY_RETURN_REVIEW_THRESHOLD and not math.isclose(
+            magnitude, _DAILY_RETURN_REVIEW_THRESHOLD,
+            rel_tol=0.0, abs_tol=_DAILY_RETURN_BOUNDARY_TOLERANCE,
+        ):
+            raise BacktestVerificationRequired(
+                f"{source} daily return on {date}: {value}; "
+                "exceeds +/-30%; verification required before evaluation can continue"
+            )
+
+
+def benchmark_returns(bench_close: pd.Series) -> pd.Series:
+    """Refuse missing prices and broad-index jumps before compounding returns."""
+    if bench_close.empty or not bench_close.index.is_unique or not bench_close.index.is_monotonic_increasing:
+        raise BacktestDataError("benchmark prices must be nonempty, unique and chronological")
+    for date, value in bench_close.items():
+        if not math.isfinite(value) or value <= 0:
+            raise BacktestDataError(f"benchmark invalid close on {date}: {value}")
+    returns = bench_close.pct_change(fill_method=None).iloc[1:]
+    _check_daily_return_moves(returns, "benchmark")
+    return returns
+
+
+def cumulative_excess(portfolio_df: pd.DataFrame, bench_close: pd.Series) -> tuple[float, bool]:
+    """Compound the daily active return, preserving the existing estimator."""
+    # Missing observations must not become synthetic cash returns. Missing
+    # portfolio dates retain the existing cash-day convention; NaN rows do not.
+    if not portfolio_df.index.is_unique or not portfolio_df.index.is_monotonic_increasing:
+        raise BacktestDataError("portfolio dates must be unique and chronological")
+    values = cast(pd.Series, portfolio_df["return"])
+    if any(not math.isfinite(value) or value < -1 for value in values):
+        raise BacktestDataError("portfolio returns must be finite and not below -1")
+    _check_daily_return_moves(values, "portfolio")
+    returns = benchmark_returns(bench_close)
+    if portfolio_df.empty:
+        return 0.0, False
+    returns = returns.loc[portfolio_df.index[0]:portfolio_df.index[-1]]
+    if returns.empty or not portfolio_df.index.isin(returns.index).all():
+        raise BacktestDataError("benchmark does not cover the portfolio dates")
+    daily_excess = portfolio_df["return"].reindex(returns.index).fillna(0) - returns
+    value = float((1 + daily_excess).prod() - 1)
+    return value, value > 0
+
+
 def aggregate_window_metrics(
     rank_ic_series: pd.Series,
     portfolio_df: pd.DataFrame,
@@ -133,37 +193,10 @@ def aggregate_window_metrics(
     raw_mean = rank_ic_series.mean()
     mean_rank_ic = None if pd.isna(raw_mean) else float(raw_mean)
 
-    # Edge case: no portfolio dates (cash-only with no trading days).
-    if portfolio_df.empty:
-        return {
-            "window_id": window_id,
-            "mean_rank_ic": mean_rank_ic,
-            "cumulative_excess_return": 0.0,
-            "is_positive_excess": False,
-            "lot_skip_count": lot_skip_count,
-        }
-
-    # bench_return: pct_change of benchmark close, drop first NaN row.
-    bench_return = bench_close.pct_change().dropna()
-
-    # Trim benchmark to portfolio period.  The 14-day pre-fetch adds extra
-    # leading rows that must not inflate excess.  pandas label-based slicing
-    # handles a missing start label gracefully (inclusive range).
-    bench_return = bench_return.loc[
-        portfolio_df.index[0] : portfolio_df.index[-1]
-    ]
-
-    # Daily excess: reindex portfolio returns to benchmark index, fill missing
-    # portfolio dates with zero (cash days during suspension etc.).
-    # Reindex target is bench_return.index (NOT bench_close.index) to avoid
-    # the NaN from the dropped first pct_change row.
-    daily_excess = (
-        portfolio_df["return"].reindex(bench_return.index).fillna(0) - bench_return
+    # Validate benchmark observations even when the portfolio has no dates.
+    cumulative_excess_return, is_positive_excess = cumulative_excess(
+        portfolio_df, bench_close
     )
-
-    # Compounding excess return.
-    cumulative_excess_return = float((1 + daily_excess).prod() - 1)
-    is_positive_excess = cumulative_excess_return > 0  # strict; zero is not positive
 
     return {
         "window_id": window_id,

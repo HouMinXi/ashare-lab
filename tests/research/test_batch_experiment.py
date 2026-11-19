@@ -235,6 +235,58 @@ def test_smoke_passes_n_epochs(
     assert "--n-epochs" in cmd
 
 
+@pytest.mark.parametrize("seeds", [None, [7]], ids=["single", "seeded"])
+def test_verification_hold_cannot_recover_a_previous_run(tmp_path, monkeypatch, seeds):
+    import re
+    from contextlib import nullcontext
+
+    import ashare_lab.research.batch_experiment as batch
+    from ashare_lab.research.metrics import BacktestVerificationRequired
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    _write_matrix_yaml(configs, "matrix_a.yaml", "a", seeds=seeds)
+    calls = {"runs": [], "recoveries": [], "copies": [], "kills": [], "run_ids": []}
+
+    def transport(command, **kwargs):
+        if isinstance(command, str) and "matrix_runner" in command:
+            calls["runs"].append(command)
+            match = re.search(r"--run-id ([0-9a-f]{32})", command)
+            calls["run_ids"].append(match[1] if match else None)
+            return subprocess.CompletedProcess(command, 255, "", "stdout lost")
+        if isinstance(command, list) and command[0] == "scp":
+            remote = command[1]
+            calls["recoveries"].append(remote)
+            suffix = "_seed7" if seeds else ""
+            current = (calls["run_ids"][-1] is not None and remote.endswith(
+                f"/matrix_results/a/result_w1{suffix}_{calls['run_ids'][-1]}.json"
+            ))
+            record = ({"status": "VERIFICATION_REQUIRED", "reason": "portfolio daily return -0.4"}
+                      if current else _make_record("a", 1))
+            Path(command[-1]).write_text(json.dumps(record))
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(f"unexpected transport: {command}")
+
+    monkeypatch.setattr(batch, "_gpu_switch", lambda *args: None)
+    monkeypatch.setattr(batch, "_gpu_lock", nullcontext)
+    monkeypatch.setattr(batch, "scp_config_to_gpu", lambda *args: None)
+    monkeypatch.setattr(batch, "scp_pred_from_gpu", lambda *args: calls["copies"].append(args))
+    monkeypatch.setattr(batch, "scp_results", lambda *args: True)
+    monkeypatch.setattr(batch, "_average_seeds", lambda *args: None)
+    monkeypatch.setattr(batch, "_kill_remote_python", lambda *args: calls["kills"].append(args))
+    monkeypatch.setattr(batch.subprocess, "run", transport)
+    output = tmp_path / "out"
+    for _ in range(2):
+        with pytest.raises(BacktestVerificationRequired, match="portfolio daily return -0.4"):
+            batch.run_matrix(str(configs), str(output), windows=[1, 2], gpu_host="fixture", gpu_repo="/fixture")
+    assert len(calls["runs"]) == 2
+    assert len(calls["recoveries"]) == 2
+    assert len(set(calls["run_ids"])) == 2
+    assert not calls["copies"]
+    assert not calls["kills"]
+    assert not (output / "results.jsonl").exists()
+
+
 # -- test_append_result --
 
 def test_append_result(tmp_path: Path) -> None:
@@ -583,7 +635,11 @@ def test_average_seeds_direct(
     mock_gw.return_value = {
         "window_id": 1, "test_start": "2021-07-01", "test_end": "2021-12-31",
     }
-    mock_bt.return_value = (pd.DataFrame({"return": [0.01]}), pd.Series([100.0]), 0)
+    mock_bt.return_value = (
+        pd.DataFrame({"return": [0.01]}, index=pd.to_datetime(["2021-07-01"])),
+        pd.Series([100.0, 100.0], index=pd.to_datetime(["2021-06-30", "2021-07-01"])),
+        0,
+    )
 
     jsonl = tmp_path / "results.jsonl"
     completed: set[tuple[str, int]] = set()

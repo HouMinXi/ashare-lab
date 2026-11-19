@@ -25,6 +25,10 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from ashare_lab.config import MODELS_DIR, load_config
+from ashare_lab.research.metrics import (
+    BacktestVerificationRequired,
+    cumulative_excess as _compute_cumulative_excess,
+)
 from ashare_lab.research.rolling import run_full_walk_forward
 from ashare_lab.research.verdict import _serialize_verdict, build_verdict
 
@@ -39,41 +43,6 @@ matplotlib.use("Agg")
 # ---------------------------------------------------------------------------
 
 
-def _compute_cumulative_excess(
-    portfolio_df: pd.DataFrame,
-    bench_close: pd.Series,
-) -> tuple[float, bool]:
-    """Compute cumulative excess return vs benchmark.
-
-    Shared helper called by both the re-backtest paths (slippage sensitivity,
-    control track, CSI300 reference) to avoid formula drift vs
-    aggregate_window_metrics.
-
-    Args:
-        portfolio_df: DataFrame with DatetimeIndex and "return" column.
-            May be empty (0 rows = cash-only).
-        bench_close: Series with DatetimeIndex of benchmark close prices.
-            14-day pre-fetch produces extra leading rows that are trimmed here.
-
-    Returns:
-        (cumulative_excess_return, is_positive_excess) tuple.
-        cumulative_excess_return = 0.0 and is_positive_excess = False when
-        portfolio_df is empty.
-    """
-    if portfolio_df.empty:
-        return 0.0, False
-
-    bench_return = bench_close.pct_change().dropna()
-    # Trim to portfolio period; 14-day pre-fetch adds extra leading rows.
-    bench_return = bench_return.loc[
-        portfolio_df.index[0] : portfolio_df.index[-1]
-    ]
-    daily_excess = (
-        portfolio_df["return"].reindex(bench_return.index).fillna(0) - bench_return
-    )
-    cumulative_excess_return = float((1 + daily_excess).prod() - 1)
-    is_positive_excess = cumulative_excess_return > 0
-    return cumulative_excess_return, is_positive_excess
 
 
 def _rebacktest_window(
@@ -738,8 +707,8 @@ def run_all_supplementary(
       4. run_control_track -- CSI500 n_drop=2 re-backtest
       5. run_csi300_reference -- fully isolated CSI300 walk-forward
 
-    Steps 1-2 are fail-fast (exceptions propagate out). Steps 3-5 are each
-    wrapped in try/except: log error and continue on failure.
+    Steps 1-2 are fail-fast (exceptions propagate out). Steps 3-5 log and
+    continue on ordinary failures, but verification holds propagate immediately.
 
     Args:
         main_window_results: List of WindowResult dicts from the main CSI500
@@ -778,16 +747,22 @@ def run_all_supplementary(
     # Steps 3-5: each wrapped; log and continue on failure.
     try:
         run_slippage_sensitivity(main_window_results, exp_dir)
+    except BacktestVerificationRequired:
+        raise
     except Exception as exc:
         log.error("run_slippage_sensitivity failed: %s", exc, exc_info=True)
 
     try:
         run_control_track(main_window_results, exp_dir)
+    except BacktestVerificationRequired:
+        raise
     except Exception as exc:
         log.error("run_control_track failed: %s", exc, exc_info=True)
 
     try:
         run_csi300_reference(exp_dir)
+    except BacktestVerificationRequired:
+        raise
     except Exception as exc:
         log.error("run_csi300_reference failed: %s", exc, exc_info=True)
 

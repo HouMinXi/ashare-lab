@@ -16,12 +16,14 @@ import json
 import logging
 import subprocess
 import sys
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
 
-from ashare_lab.research.metrics import CELL_SCHEMA_KEYS
+from ashare_lab.research.matrix_runner import result_filename
+from ashare_lab.research.metrics import BacktestVerificationRequired, CELL_SCHEMA_KEYS
 
 log = logging.getLogger(__name__)
 
@@ -257,16 +259,13 @@ def _recover_result_from_gpu(
     wid: int,
     local_dir: str,
     seed: int | None = None,
+    run_id: str | None = None,
 ) -> dict | None:
     """Try to SCP result JSON from GPU when stdout was lost.
 
     Returns parsed record dict, or None if file does not exist on GPU.
     """
-    result_name = (
-        f"result_w{wid}_seed{seed}.json"
-        if seed is not None
-        else f"result_w{wid}.json"
-    )
+    result_name = result_filename(wid, seed, run_id)
     remote = f"{gpu_host}:{gpu_repo}/matrix_results/{tag}/{result_name}"
     local_path = Path(local_dir) / tag / result_name
     local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -413,13 +412,15 @@ def _run_matrix_inner(
                     if smoke and smoke_epochs is None:
                         smoke_epochs = 3 if model_type == "densemble" else 5
 
+                    run_id = uuid.uuid4().hex
+                    remote_results = f"matrix_results/{tag}"
                     cmd = (
                         f"ssh -o ConnectTimeout=10 {gpu_host} "
                         f'"cd /d {gpu_repo} && python -m ashare_lab.research.matrix_runner '
                         f"--config configs/{config_name} "
                         f"--window {wid} "
-                        f"--output-dir matrix_results/{tag} "
-                        f"--seed {seed}"
+                        f"--output-dir {remote_results} "
+                        f"--seed {seed} --run-id {run_id}"
                     )
                     if smoke_epochs is not None:
                         cmd += f" --n-epochs {smoke_epochs}"
@@ -450,8 +451,11 @@ def _run_matrix_inner(
                     if record is None:
                         record = _recover_result_from_gpu(
                             gpu_host, gpu_repo, tag, wid, output_dir,
-                            seed=seed,
+                            seed=seed, run_id=run_id,
                         )
+
+                    if isinstance(record, dict) and record.get("status") == "VERIFICATION_REQUIRED":
+                        raise BacktestVerificationRequired(record["reason"])
 
                     if record is None:
                         log.error(
@@ -469,13 +473,13 @@ def _run_matrix_inner(
                     pred_name = f"pred_w{wid}_seed{seed}.parquet"
                     scp_pred_from_gpu(
                         gpu_host, gpu_repo,
-                        f"matrix_results/{tag}", str(Path(output_dir) / tag),
+                        remote_results, str(Path(output_dir) / tag),
                         pred_name,
                     )
                     if seed == seeds[0]:
                         scp_pred_from_gpu(
                             gpu_host, gpu_repo,
-                            f"matrix_results/{tag}",
+                            remote_results,
                             str(Path(output_dir) / tag),
                             f"labels_w{wid}.parquet",
                         )
@@ -500,12 +504,14 @@ def _run_matrix_inner(
                 if smoke and smoke_epochs is None:
                     smoke_epochs = 3 if model_type == "densemble" else 5
 
+                run_id = uuid.uuid4().hex
+                remote_results = f"matrix_results/{tag}"
                 cmd = (
                     f"ssh -o ConnectTimeout=10 {gpu_host} "
                     f'"cd /d {gpu_repo} && python -m ashare_lab.research.matrix_runner '
                     f"--config configs/{config_name} "
                     f"--window {wid} "
-                    f"--output-dir matrix_results/{tag}"
+                    f"--output-dir {remote_results} --run-id {run_id}"
                 )
                 if smoke_epochs is not None:
                     cmd += f" --n-epochs {smoke_epochs}"
@@ -534,8 +540,11 @@ def _run_matrix_inner(
                 if record is None:
                     # stdout lost or SSH failed; try GPU-side result file.
                     record = _recover_result_from_gpu(
-                        gpu_host, gpu_repo, tag, wid, output_dir,
+                        gpu_host, gpu_repo, tag, wid, output_dir, run_id=run_id,
                     )
+
+                if isinstance(record, dict) and record.get("status") == "VERIFICATION_REQUIRED":
+                    raise BacktestVerificationRequired(record["reason"])
 
                 if record is None:
                     log.error(
@@ -548,12 +557,12 @@ def _run_matrix_inner(
                 # SCP artifacts BEFORE marking complete (W2-F2).
                 scp_pred_from_gpu(
                     gpu_host, gpu_repo,
-                    f"matrix_results/{tag}", str(Path(output_dir) / tag),
+                    remote_results, str(Path(output_dir) / tag),
                     f"pred_w{wid}.parquet",
                 )
                 scp_pred_from_gpu(
                     gpu_host, gpu_repo,
-                    f"matrix_results/{tag}", str(Path(output_dir) / tag),
+                    remote_results, str(Path(output_dir) / tag),
                     f"labels_w{wid}.parquet",
                 )
 

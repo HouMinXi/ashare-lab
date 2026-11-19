@@ -19,7 +19,7 @@ import pandas as pd
 
 from ashare_lab.config import load_config
 from ashare_lab.research.backtest import run_backtest
-from ashare_lab.research.metrics import aggregate_window_metrics, daily_rank_ic
+from ashare_lab.research.metrics import BacktestDataError, aggregate_window_metrics, daily_rank_ic
 from ashare_lab.research.smoke_test import get_all_windows
 from ashare_lab.research.train import train_window
 
@@ -40,10 +40,10 @@ def run_full_walk_forward(
     backtest, computes RankIC and excess return metrics, and persists
     predictions.
 
-    Per-window errors are caught and logged with full tracebacks (window
-    isolation). However, if zero windows complete or fewer than min_windows
-    succeed, the function raises RuntimeError to prevent silent empty
-    verdicts.
+    Invalid or unverified benchmark/portfolio data aborts the evaluation.
+    Other per-window errors are caught and logged (window isolation). If zero
+    windows complete or fewer than min_windows succeed, the function raises
+    RuntimeError to prevent silent empty verdicts.
 
     All windows from get_all_windows() are evaluated regardless of
     is_complete (incomplete windows count in the denominator with no
@@ -179,6 +179,8 @@ def run_full_walk_forward(
                 result["is_positive_excess"],
             )
 
+        except BacktestDataError:
+            raise
         except Exception:
             log.exception("W%d: FAILED during training/backtest", window_id)
             failed_windows.append(window_id)

@@ -11,6 +11,7 @@ import logging
 import pandas as pd
 
 from ashare_lab.config import load_config
+from ashare_lab.research.metrics import benchmark_returns
 
 log = logging.getLogger(__name__)
 
@@ -87,21 +88,6 @@ def run_backtest(
         slippage,
     )
 
-    portfolio_metric, indicator = backtest_daily(
-        start_time=test_start,
-        end_time=test_end,
-        strategy=strategy,
-        account=cm["account"],
-        benchmark=benchmark_symbol,
-        exchange_kwargs=exchange_kwargs,
-    )
-
-    # portfolio_metric may be a freq-dict {"1day": DataFrame} or a DataFrame.
-    if isinstance(portfolio_metric, dict):
-        portfolio_df: pd.DataFrame = portfolio_metric["1day"]
-    else:
-        portfolio_df = portfolio_metric
-
     # Fetch benchmark close with 14-day pre-fetch for pct_change alignment.
     test_start_ts = pd.Timestamp(test_start)
     pre_fetch_start = (test_start_ts - pd.Timedelta(days=14)).strftime("%Y-%m-%d")
@@ -116,6 +102,23 @@ def run_backtest(
     # In pandas 2.x, xs on a single-column DataFrame returns a DataFrame, not
     # a Series.  Extract the "$close" column to guarantee a Series.
     bench_close: pd.Series = bench_df.xs(benchmark_symbol, level="instrument")["$close"]
+
+    benchmark_returns(bench_close)
+
+    portfolio_metric, indicator = backtest_daily(
+        start_time=test_start,
+        end_time=test_end,
+        strategy=strategy,
+        account=cm["account"],
+        benchmark=benchmark_symbol,
+        exchange_kwargs=exchange_kwargs,
+    )
+
+    # portfolio_metric may be a freq-dict {"1day": DataFrame} or a DataFrame.
+    if isinstance(portfolio_metric, dict):
+        portfolio_df: pd.DataFrame = portfolio_metric["1day"]
+    else:
+        portfolio_df = portfolio_metric
 
     # Unpack indicator: may be a freq-dict {"1day": date-keyed dict} or
     # directly a date-keyed dict (date -> DataFrame).

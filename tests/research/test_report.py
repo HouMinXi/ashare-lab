@@ -38,6 +38,33 @@ class TestMakeExpDir:
 
 
 class TestRunVerdictPhase:
+    def test_supplementary_verification_hold_withholds_acceptance_credit(self, tmp_path, monkeypatch):
+        import json
+
+        import ashare_lab.research.report as report
+        import ashare_lab.research.supplementary as supplementary
+        from ashare_lab.research.metrics import BacktestVerificationRequired
+
+        verdict = {"gate": "PASS", "mean_rank_ic": 0.03, "positive_excess_pct": 1.0, "note": "main pass"}
+        config = {"gate": {}, "universe": {"primary": "csi1000"}, "strategy": {"topk": 15}}
+        config_path = tmp_path / "input.yaml"
+        config_path.write_text("fixture: true\n")
+        monkeypatch.setattr(report, "CONFIG_PATH", config_path)
+        monkeypatch.setattr(report, "load_config", lambda: config)
+        monkeypatch.setattr(report, "build_verdict", lambda **kwargs: dict(verdict))
+        monkeypatch.setattr(report, "write_ic_csv_png", lambda *args, **kwargs: None)
+
+        def hold(*args):
+            raise BacktestVerificationRequired("benchmark daily return; verification required")
+
+        monkeypatch.setattr(supplementary, "run_all_supplementary", hold)
+        with pytest.raises(BacktestVerificationRequired):
+            report.run_verdict_phase([], tmp_path, 1)
+        record = json.loads((tmp_path / "verdict.json").read_text())
+        assert record["gate"] == "VERIFICATION_REQUIRED"
+        assert record["note"] == "benchmark daily return; verification required"
+        assert record["mean_rank_ic"] == verdict["mean_rank_ic"]
+
     def test_fail_gate_calls_sys_exit(self, tmp_path):
         """run_verdict_phase calls sys.exit(1) when gate is FAIL."""
         from ashare_lab.research.report import run_verdict_phase

@@ -129,12 +129,54 @@ class TestMergeCandidateConfig:
         assert w["train_end"] == "2020-12-31"
 
 
+@pytest.mark.parametrize("run_id", [None, "a" * 32])
+@pytest.mark.parametrize("seed", [None, 7])
+def test_result_filename_preserves_legacy_and_scopes_managed_runs(run_id, seed):
+    from ashare_lab.research.matrix_runner import result_filename
+
+    expected = "result_w1" + ("_seed7" if seed is not None else "")
+    expected += ("_" + run_id) if run_id is not None else ""
+    assert result_filename(1, seed, run_id) == expected + ".json"
+
+
+@pytest.mark.parametrize("run_id", ["", "../escape", "A" * 32, "a" * 31, "a" * 33, "a" * 32 + "\n"])
+def test_result_filename_rejects_invalid_run_identity(run_id):
+    from ashare_lab.research.matrix_runner import result_filename
+
+    with pytest.raises(ValueError, match="run_id"):
+        result_filename(1, None, run_id)
+
+
+def test_matrix_cli_forwards_run_identity(monkeypatch, capsys):
+    import sys
+
+    import ashare_lab.research.matrix_runner as runner
+
+    received = {}
+
+    def cell(*args, **kwargs):
+        received.update(kwargs)
+        return {"model": "fixture"}
+
+    monkeypatch.setattr(runner, "run_cell", cell)
+    monkeypatch.setattr(sys, "argv", ["matrix_runner", "--config", "fixture.yaml", "--window", "1",
+                                     "--output-dir", "fixture-out", "--run-id", "a" * 32])
+    runner.main()
+    assert received["run_id"] == "a" * 32
+    assert json.loads(capsys.readouterr().out) == {"model": "fixture"}
+
+
 class TestRunCellWiring:
     """Proves run_cell actually calls the new seams (not just that the
     helpers work in isolation). All heavy/GPU stages are faked; the config
     load path and window resolution run for real."""
 
-    def test_overlay_and_turnover_reach_record(self, tmp_path, monkeypatch) -> None:
+    @pytest.mark.parametrize("run_id", [None, "a" * 32], ids=["manual", "managed"])
+    @pytest.mark.parametrize("seed", [None, 7], ids=["unseeded", "seeded"])
+    @pytest.mark.parametrize(
+        "anomaly", [None, "benchmark-up", "benchmark-down", "portfolio-up", "portfolio-down"],
+    )
+    def test_overlay_and_turnover_reach_record(self, tmp_path, monkeypatch, run_id, seed, anomaly) -> None:
         import ashare_lab.research.backtest as backtest_mod
         import ashare_lab.research.train as train_mod
         from ashare_lab.research import smoke_test as st
@@ -177,7 +219,10 @@ class TestRunCellWiring:
             {"return": [0.01, -0.005], "turnover": [0.20, 0.40]},
             index=bench_idx,
         )
-        bench_close = pd.Series([100.0, 101.0], index=bench_idx)
+        bench_close = pd.Series(
+            [99.0, 100.0, 101.0],
+            index=pd.to_datetime(["2021-06-30", "2021-07-01", "2021-07-02"]),
+        )
 
         def fake_run_backtest(window, pred_arg, n_drop, slippage_override=None):
             return portfolio_df, bench_close, 0
@@ -187,11 +232,46 @@ class TestRunCellWiring:
         # Pin the baseline explicitly instead of relying on the module default.
         monkeypatch.setattr(cfg, "CONFIG_PATH", BASELINE_PATH)
 
+        if anomaly is not None:
+            from ashare_lab.research.metrics import BacktestVerificationRequired
+
+            source, direction = anomaly.split("-")
+            daily_return = 0.300001 if direction == "up" else -0.300001
+            if source == "benchmark":
+                bench_close.iloc[-1] = bench_close.iloc[-2] * (1 + daily_return)
+            else:
+                portfolio_df.iloc[-1, 0] = daily_return
+            from ashare_lab.research.matrix_runner import result_filename
+            result_path = tmp_path / "out" / result_filename(1, seed, run_id)
+            with pytest.raises(BacktestVerificationRequired, match=source):
+                run_cell(str(cand_path), 1, str(tmp_path / "out"), seed=seed, run_id=run_id)
+            assert result_path.is_file(), "current dispatch must persist its verification receipt"
+            held = json.loads(result_path.read_text())
+            assert held["status"] == "VERIFICATION_REQUIRED"
+            assert held["model"] == "win1_tra"
+            assert held["window"] == 1
+            assert held["seed"] == seed
+            assert source in held["reason"]
+            assert not {"ic", "excess", "maxdd", "completed_at"} & held.keys()
+            return
+
         record = run_cell(
             config_path=str(cand_path),
             window_id=1,
             output_dir=str(tmp_path / "out"),
+            seed=seed,
+            run_id=run_id,
         )
+
+        from ashare_lab.research.matrix_runner import result_filename
+        receipt_path = tmp_path / "out" / result_filename(1, seed, run_id)
+        assert receipt_path.is_file(), "current dispatch must persist its completed receipt"
+        assert json.loads(receipt_path.read_text()) == record
+        if run_id is not None:
+            assert not (tmp_path / "out" / result_filename(1, seed)).exists()
+        prediction_name = "pred_w1_seed7.parquet" if seed is not None else "pred_w1.parquet"
+        assert (tmp_path / "out" / prediction_name).is_file()
+        assert (tmp_path / "out" / "labels_w1.parquet").is_file()
 
         # The overlay reached the live config before window resolution.
         assert seen["walk_forward"]["train_window_years"] == 1
@@ -235,7 +315,10 @@ class TestRunCellWiring:
         bench_idx = pd.date_range("2021-07-01", periods=2, freq="B")
         # No turnover column at all.
         portfolio_df = pd.DataFrame({"return": [0.01, -0.005]}, index=bench_idx)
-        bench_close = pd.Series([100.0, 101.0], index=bench_idx)
+        bench_close = pd.Series(
+            [99.0, 100.0, 101.0],
+            index=pd.to_datetime(["2021-06-30", "2021-07-01", "2021-07-02"]),
+        )
 
         def fake_run_backtest(window, pred_arg, n_drop, slippage_override=None):
             return portfolio_df, bench_close, 0

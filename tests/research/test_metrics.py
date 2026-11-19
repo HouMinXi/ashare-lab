@@ -185,6 +185,133 @@ class TestAggregateWindowMetrics:
             dtype=float,
         )
 
+    def test_benchmark_scale_break_is_rejected(self):
+        # Actual stored SH000852 closes at the 2026-11-09 boundary.
+        benchmark = _make_bench_close(
+            ["2026-11-06", "2026-11-09"], [6.5711855888, 6499.7426757812]
+        )
+        portfolio = _make_portfolio_df(["2026-11-09"], [0.001])
+        with pytest.raises(ValueError, match="benchmark.*2026-11-09"):
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+
+    @pytest.mark.parametrize("closes", [[100, 0], [100, float("nan")], [100, float("inf")], [100, 1]])
+    def test_invalid_benchmark_prices_are_rejected(self, closes):
+        benchmark = _make_bench_close(["2026-11-06", "2026-11-09"], closes)
+        portfolio = _make_portfolio_df(["2026-11-09"], [0.001])
+        with pytest.raises(ValueError, match="benchmark"):
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+
+    def test_shared_excess_helper_rejects_the_same_scale_break(self):
+        from ashare_lab.research.supplementary import _compute_cumulative_excess
+
+        benchmark = _make_bench_close(["2026-11-06", "2026-11-09"], [6.5711855888, 6499.7426757812])
+        portfolio = _make_portfolio_df(["2026-11-09"], [0.001])
+        with pytest.raises(ValueError, match="benchmark.*2026-11-09"):
+            _compute_cumulative_excess(portfolio, benchmark)
+
+    def test_valid_active_return_matches_hand_calculation(self):
+        benchmark = _make_bench_close(["2026-11-06", "2026-11-09", "2026-11-10"], [100, 101, 103.02])
+        portfolio = _make_portfolio_df(["2026-11-09", "2026-11-10"], [0.03, 0.01])
+        result = aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+        # (1 + .03 - .01) * (1 + .01 - .02) - 1 = .0098.
+        assert result["cumulative_excess_return"] == pytest.approx(0.0098)
+
+    @pytest.mark.parametrize(
+        "value", [0.300001, -0.300001, 0.30 + 1e-10, -0.30 - 1e-10, 1.0, -0.40, 1_000_000.0],
+    )
+    def test_large_portfolio_daily_move_requires_verification(self, value):
+        from ashare_lab.research.metrics import BacktestDataError
+
+        benchmark = _make_bench_close(["2026-11-06", "2026-11-09"], [100, 100])
+        portfolio = _make_portfolio_df(["2026-11-09"], [value])
+        original = portfolio.copy(deep=True)
+        with pytest.raises(BacktestDataError, match="portfolio") as caught:
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+        assert type(caught.value).__name__ == "BacktestVerificationRequired"
+        assert "2026-11-09" in str(caught.value)
+        assert "verification" in str(caught.value)
+        pd.testing.assert_frame_equal(portfolio, original)
+
+    @pytest.mark.parametrize("value", [0.30, -0.30, 0.30 - 1e-10, -0.30 + 1e-10])
+    @pytest.mark.parametrize("source", ["portfolio", "benchmark"])
+    def test_daily_return_at_or_inside_trial_boundary_is_allowed(self, value, source):
+        # pct_change(100 -> 130) rounds to 0.30000000000000004.
+        benchmark = _make_bench_close(
+            ["2026-11-06", "2026-11-09"], [100, 100 * (1 + value) if source == "benchmark" else 100]
+        )
+        portfolio = _make_portfolio_df(["2026-11-09"], [value if source == "portfolio" else 0.0])
+        result = aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+        expected = value if source == "portfolio" else -value
+        assert result["cumulative_excess_return"] == pytest.approx(expected)
+        assert result["is_positive_excess"] is (expected > 0)
+
+    @pytest.mark.parametrize("value", [0.30 + 1e-10, -0.30 - 1e-10, 0.50, -0.50])
+    def test_large_benchmark_daily_move_requires_verification(self, value):
+        from ashare_lab.research.metrics import BacktestVerificationRequired
+
+        benchmark = _make_bench_close(["2026-11-06", "2026-11-09"], [100, 100 * (1 + value)])
+        portfolio = _make_portfolio_df(["2026-11-09"], [0.0])
+        original = benchmark.copy(deep=True)
+        with pytest.raises(BacktestVerificationRequired, match="benchmark.*2026-11-09.*verification"):
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+        pd.testing.assert_series_equal(benchmark, original)
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), -1.01])
+    def test_invalid_portfolio_returns_remain_data_errors(self, value):
+        from ashare_lab.research.metrics import BacktestDataError, BacktestVerificationRequired
+
+        benchmark = _make_bench_close(["2026-11-06", "2026-11-09"], [100, 100])
+        portfolio = _make_portfolio_df(["2026-11-09"], [value])
+        with pytest.raises(BacktestDataError, match="portfolio returns") as caught:
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+        assert not isinstance(caught.value, BacktestVerificationRequired)
+
+    @pytest.mark.parametrize("daily_return", [0.300001, -0.300001])
+    def test_empty_portfolio_does_not_bypass_benchmark_verification(self, daily_return):
+        from ashare_lab.research.metrics import BacktestVerificationRequired
+
+        portfolio = _make_portfolio_df([], [])
+        benchmark = _make_bench_close(
+            ["2026-11-06", "2026-11-09"], [100, 100 * (1 + daily_return)]
+        )
+        with pytest.raises(BacktestVerificationRequired, match="benchmark"):
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+
+    @pytest.mark.parametrize("source", ["portfolio", "benchmark"])
+    def test_trial_checks_daily_moves_not_cumulative_return(self, source):
+        dates = ["2026-11-06", "2026-11-09", "2026-11-10", "2026-11-11"]
+        benchmark = _make_bench_close(dates, [100, 120, 144, 172.8] if source == "benchmark" else [100] * 4)
+        portfolio = _make_portfolio_df(dates[1:], [0.20] * 3 if source == "portfolio" else [0.0] * 3)
+        result = aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+        expected = 1.2 ** 3 - 1 if source == "portfolio" else 0.8 ** 3 - 1
+        assert result["cumulative_excess_return"] == pytest.approx(expected)
+
+    def test_missing_benchmark_date_is_not_silently_dropped(self):
+        benchmark = _make_bench_close(["2026-11-06", "2026-11-10"], [100, 101])
+        portfolio = _make_portfolio_df(["2026-11-09"], [0.01])
+        with pytest.raises(ValueError, match="benchmark does not cover"):
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+
+    def test_disjoint_benchmark_dates_are_not_treated_as_cash(self):
+        benchmark = _make_bench_close(["2026-11-10", "2026-11-11"], [100, 101])
+        portfolio = _make_portfolio_df(["2026-11-06"], [0.01])
+        with pytest.raises(ValueError, match="benchmark does not cover"):
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+
+    @pytest.mark.parametrize("dates", [[], ["2026-11-09", "2026-11-06"], ["2026-11-06", "2026-11-06"]])
+    def test_invalid_benchmark_date_sequences_are_rejected(self, dates):
+        benchmark = _make_bench_close(dates, [100.0] * len(dates))
+        portfolio = _make_portfolio_df(["2026-11-09"], [0.001])
+        with pytest.raises(ValueError, match="benchmark prices"):
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+
+    @pytest.mark.parametrize("dates", [["2026-11-10", "2026-11-09"], ["2026-11-09", "2026-11-09"]])
+    def test_invalid_portfolio_date_sequences_are_rejected(self, dates):
+        portfolio = _make_portfolio_df(dates, [0.01, 0.01])
+        benchmark = _make_bench_close(["2026-11-06", "2026-11-09", "2026-11-10"], [100, 101, 102])
+        with pytest.raises(ValueError, match="portfolio dates"):
+            aggregate_window_metrics(self._basic_rank_ic(), portfolio, benchmark, 11, 0)
+
     def test_positive_excess_return(self):
         """Portfolio outperforms benchmark -> is_positive_excess=True."""
         rank_ic = self._basic_rank_ic()

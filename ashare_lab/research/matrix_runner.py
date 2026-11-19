@@ -13,6 +13,7 @@ import argparse
 import copy
 import json
 import logging
+import re
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ from typing import TYPE_CHECKING
 import yaml
 
 from ashare_lab import config as cfg
-from ashare_lab.research.metrics import CELL_SCHEMA_KEYS, is_valid_turnover
+from ashare_lab.research.metrics import BacktestVerificationRequired, CELL_SCHEMA_KEYS, is_valid_turnover
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -62,12 +63,22 @@ def extract_mean_turnover(portfolio_df: "pd.DataFrame") -> float | None:
     return sum(values) / len(values)
 
 
+def result_filename(window_id: int, seed: int | None, run_id: str | None = None) -> str:
+    """Name a result receipt without changing model or prediction locations."""
+    if run_id is not None and re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
+        raise ValueError("run_id must be 32 lowercase hexadecimal characters")
+    seed_part = f"_seed{seed}" if seed is not None else ""
+    run_part = f"_{run_id}" if run_id is not None else ""
+    return f"result_w{window_id}{seed_part}{run_part}.json"
+
+
 def run_cell(
     config_path: str,
     window_id: int,
     output_dir: str,
     seed: int | None = None,
     n_epochs: int | None = None,
+    run_id: str | None = None,
 ) -> dict:
     """Train one model on one window, backtest, return metrics record.
 
@@ -89,8 +100,10 @@ def run_cell(
         candidate = yaml.safe_load(f)
 
     tag: str = candidate["matrix"]["tag"]
+    result_name = result_filename(window_id, seed, run_id)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    result_path = out / result_name
 
     # Merge candidate model section into baseline config.
     # Load baseline, overlay model, write to temp file, point cfg at it.
@@ -206,17 +219,17 @@ def run_cell(
 
         # Persist result to GPU-local file so batch_experiment can recover
         # it via SCP if the SSH stdout pipe breaks.
-        result_name = (
-            f"result_w{window_id}_seed{seed}.json"
-            if seed is not None
-            else f"result_w{window_id}.json"
-        )
-        result_path = out / result_name
         result_path.write_text(json.dumps(record), encoding="utf-8")
         log.info("result written: %s", result_path)
 
         return record
 
+    except BacktestVerificationRequired as exc:
+        result_path.write_text(json.dumps({
+            "status": "VERIFICATION_REQUIRED", "reason": str(exc),
+            "model": tag, "window": window_id, "seed": seed,
+        }), encoding="utf-8")
+        raise
     finally:
         # Restore original config path.
         cfg.CONFIG_PATH = original_config_path
@@ -241,11 +254,12 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True, help="Output directory")
     parser.add_argument("--seed", type=int, default=None, help="Random seed")
     parser.add_argument("--n-epochs", type=int, default=None, help="Epoch override")
+    parser.add_argument("--run-id", help="Current dispatch receipt identifier")
     args = parser.parse_args()
 
     record = run_cell(
         args.config, args.window, args.output_dir,
-        seed=args.seed, n_epochs=args.n_epochs,
+        seed=args.seed, n_epochs=args.n_epochs, run_id=args.run_id,
     )
     # Last line of stdout = JSON record for batch_experiment.py to parse.
     print(json.dumps(record))

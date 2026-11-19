@@ -258,11 +258,11 @@ def test_densemble_dispatch():
 
 
 class TestRunBacktest:
-    def _run_with_mocks(self, mock_portfolio_metric, mock_indicator):
+    def _run_with_mocks(self, mock_portfolio_metric, mock_indicator, benchmark=None):
         """Helper: call run_backtest with standard mocks and return results."""
         import ashare_lab.research.backtest as bt_mod
 
-        bench_df = _make_bench_multiindex_df()
+        bench_df = _make_bench_multiindex_df() if benchmark is None else benchmark
         pred = _make_pred(["2023-07-03"] * 5, list("ABCDE"), [1.0] * 5)
 
         mock_backtest_daily = mock.MagicMock(
@@ -329,6 +329,12 @@ class TestRunBacktest:
             mock_indicator=mock_indicator,
         )
         assert lot_skip_count == 1  # one row where |200 - 0| > 1e-6
+
+    def test_backtest_refuses_broken_benchmark(self):
+        benchmark = _make_bench_multiindex_df()
+        benchmark.iloc[1, 0] = 3800000
+        with pytest.raises(ValueError, match="benchmark"):
+            self._run_with_mocks(_make_portfolio_df(), {}, benchmark=benchmark)
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +471,39 @@ class TestRunFullWalkForward:
         assert pred_path.name == "pred_w1.parquet", (
             f"PredictionFile schema requires 'pred_w{{N}}.parquet'; got {pred_path.name!r}"
         )
+
+    def test_benchmark_data_error_aborts_the_whole_run(self, tmp_path):
+        import ashare_lab.research.rolling as rolling_mod
+        from ashare_lab.research.metrics import BacktestDataError
+
+        pred, label = self._pred_and_label()
+        with mock.patch.object(rolling_mod, "get_all_windows", return_value=[self._make_window(1)]), \
+             mock.patch.object(rolling_mod, "train_window", return_value=(tmp_path / "w1.pt", pred, label)), \
+             mock.patch.object(rolling_mod, "run_backtest", side_effect=BacktestDataError("benchmark broken")), \
+             mock.patch.object(rolling_mod, "load_config", return_value={"walk_forward": {"min_windows": 0}}):
+            with pytest.raises(BacktestDataError, match="benchmark broken"):
+                rolling_mod.run_full_walk_forward(tmp_path, 1, "csi1000")
+
+    @pytest.mark.parametrize("source", ["portfolio", "benchmark"])
+    @pytest.mark.parametrize("daily_return", [0.300001, -0.300001])
+    def test_verification_hold_aborts_without_a_completed_window(self, tmp_path, source, daily_return):
+        import ashare_lab.research.rolling as rolling_mod
+        from ashare_lab.research.metrics import BacktestVerificationRequired
+
+        pred, label = self._pred_and_label()
+        portfolio, benchmark = self._portfolio_and_bench()
+        if source == "portfolio":
+            portfolio.iloc[0, 0] = daily_return
+        else:
+            benchmark.iloc[-1] = benchmark.iloc[0] * (1 + daily_return)
+        with mock.patch.object(rolling_mod, "get_all_windows", return_value=[self._make_window(1)]), \
+             mock.patch.object(rolling_mod, "train_window", return_value=(tmp_path / "w1.pt", pred, label)), \
+             mock.patch.object(rolling_mod, "run_backtest", return_value=(portfolio, benchmark, 0)), \
+             mock.patch.object(rolling_mod, "load_config", return_value={"walk_forward": {"min_windows": 0}}):
+            with pytest.raises(BacktestVerificationRequired, match=source):
+                rolling_mod.run_full_walk_forward(tmp_path, 1, "csi1000")
+        assert not list(tmp_path.rglob("pred_w*.parquet"))
+        assert not list(tmp_path.rglob("verdict*.json"))
 
 
 def test_meta_write_failure_is_fail_open():

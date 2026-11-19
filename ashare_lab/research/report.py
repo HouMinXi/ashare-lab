@@ -18,6 +18,7 @@ from pathlib import Path
 import pandas as pd
 
 from ashare_lab.config import CONFIG_PATH, PROJECT_ROOT, load_config
+from ashare_lab.research.metrics import BacktestVerificationRequired
 from ashare_lab.research.verdict import (
     build_verdict,
     write_ic_csv_png,
@@ -112,18 +113,21 @@ def run_verdict_phase(
         log.error("gate FAIL: exiting with code 1")
         sys.exit(1)
 
-    # PASS or BORDER_PASS: trigger supplementary analysis from plan 02-04.
-    # Steps 1-2 inside run_all_supplementary are fail-fast (finalize_artifacts,
-    # write_feature_importance); let their exceptions propagate so the operator
-    # knows artifact production failed.  Steps 3-5 are internally wrapped and
-    # log+continue on their own.  ImportError is caught separately to allow
-    # phased rollout where the supplementary module does not yet exist.
+    # PASS or BORDER_PASS: trigger supplementary analysis. Ordinary optional
+    # failures may log and continue, but verification holds must propagate and
+    # replace any previously written acceptance verdict.
     try:
         from ashare_lab.research.supplementary import run_all_supplementary
     except ImportError as e:
         log.warning("supplementary module not available: %s", e)
     else:
-        run_all_supplementary(window_results, exp_dir)
+        try:
+            run_all_supplementary(window_results, exp_dir)
+        except BacktestVerificationRequired as exc:
+            verdict_dict["gate"] = "VERIFICATION_REQUIRED"
+            verdict_dict["note"] = str(exc)
+            write_verdict(verdict_dict, exp_dir)
+            raise
 
     return verdict_dict
 
