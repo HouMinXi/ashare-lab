@@ -14,6 +14,7 @@ declared new -- a suspended stock that resumes must not restart at factor 1.0.
 from __future__ import annotations
 
 import math
+import stat
 import struct
 from functools import lru_cache
 from pathlib import Path
@@ -34,13 +35,21 @@ def _calendar_cached(path: str, mtime: float) -> tuple[str, ...]:
 
 def calendar(provider_uri: Path) -> tuple[str, ...]:
     """Trading calendar, cached until the file changes."""
+    provider_uri = Path(provider_uri).expanduser()
     path = Path(provider_uri) / "calendars" / "day.txt"
+    if path.parent.is_symlink():
+        return ()
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        # A fifo would block every reader; a link would read another tree's
+        # calendar as if it were this store's.
+        return ()
     if not path.exists():
         return ()
     return _calendar_cached(str(path), path.stat().st_mtime)
 
 
 def feature_dir(provider_uri: Path, symbol: str) -> Path:
+    provider_uri = Path(provider_uri).expanduser()
     return Path(provider_uri) / "features" / symbol.lower()
 
 
@@ -51,8 +60,19 @@ def read_field(provider_uri: Path, symbol: str, field: str) -> tuple[int, np.nda
     interrupted write. Reading the last four bytes of it yields a denormal, and
     a denormal factor silently destroys the series, so it is rejected here.
     """
+    provider_uri = Path(provider_uri).expanduser()
+    features = Path(provider_uri) / "features"
     path = feature_dir(provider_uri, symbol) / f"{field}.day.bin"
+    if features.is_symlink() or path.parent.is_symlink() or path.is_symlink():
+        # stat() below follows the link, so a leaf link would read another
+        # tree's series as this store's.
+        return None
     try:
+        # A fifo at this path would block the read forever; only a regular file
+        # can hold points.
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
         raw = path.read_bytes()
     except OSError:
         return None
@@ -77,6 +97,7 @@ def last_state(provider_uri: Path, symbol: str) -> tuple[PrevState, str] | None:
     it had when it last traded. Returns None when the symbol has no usable
     history at all -- either no files, or nothing but NaN.
     """
+    provider_uri = Path(provider_uri).expanduser()
     directory = feature_dir(provider_uri, symbol)
     if not directory.is_dir():
         return None
