@@ -21,6 +21,10 @@ import logging
 import os
 import re
 import time
+
+import requests
+
+from ashare_lab.data.tls import certificate_failure
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -96,6 +100,7 @@ _BS_CACHE_DIR = PROJECT_ROOT / "data" / "baostock_cache"
 
 
 # -- baostock CSV cache helpers (cache-first, live-API fallback) --
+
 
 def _bs_code_to_universe(bs_code: str, symbols: set[str]) -> str | None:
     """Map baostock 'sh.600006' to a matching universe symbol."""
@@ -309,12 +314,6 @@ def _fetch_ipo_calendar(listing_date: str) -> list[dict]:
     On HTTP or parse failure: log warning, return [] (IPO step
     becomes a no-op).
     """
-    try:
-        import requests
-    except ImportError:
-        logger.warning("requests not installed, IPO calendar unavailable")
-        return []
-
     url = (
         "https://datacenter-web.eastmoney.com/api/data/v1/get"
         "?sortColumns=LISTING_DATE"
@@ -593,6 +592,28 @@ def _try_baostock_fallback(ctx: DailyRunContext, chenditc_exc: Exception) -> int
         return 2
 
 
+def _transient_download_failure(exc: Exception) -> bool:
+    """Retryable network or server-side failure, as opposed to a refusal."""
+    if certificate_failure(exc):
+        return False
+    decode_errors = tuple(
+        cls for cls in (getattr(requests.exceptions, "ContentDecodingError", None),
+                        getattr(requests.exceptions, "JSONDecodeError", None))
+        if cls is not None
+    )
+    if decode_errors and isinstance(exc, decode_errors):
+        # A truncated or HTML-instead-of-JSON body is a download problem.
+        return True
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout,
+                        requests.exceptions.ChunkedEncodingError,
+                        requests.exceptions.RetryError)):
+        return True
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(exc.response, "status_code", None)
+        return status is not None and (status >= 500 or status == 429)
+    return False
+
+
 def _step3_data_update(ctx: DailyRunContext) -> int:
     """Refresh qlib data feed; return 1 if stale, 2 on error, -1 to continue."""
     if ctx.steps == {"signal"}:
@@ -604,7 +625,11 @@ def _step3_data_update(ctx: DailyRunContext) -> int:
 
     # If fetch-today already populated qlib data for this trade_date,
     # skip the chenditc refresh entirely.
-    from ashare_lab.data.update import _read_calendar_last_date, DEFAULT_PROVIDER_URI, daily_refresh
+    from ashare_lab.data.update import (
+        DEFAULT_PROVIDER_URI,
+        _read_calendar_last_date,
+        daily_refresh,
+    )
     cal_last = _read_calendar_last_date(DEFAULT_PROVIDER_URI)
     if cal_last and cal_last >= ctx.trade_date:
         logger.info("qlib data already covers %s (cal=%s), skipping chenditc", ctx.trade_date, cal_last)
@@ -613,8 +638,17 @@ def _step3_data_update(ctx: DailyRunContext) -> int:
     try:
         stale = daily_refresh()
     except Exception as exc:
-        stale = _try_baostock_fallback(ctx, exc)
-        if stale == 2:
+        if _transient_download_failure(exc):
+            stale = _try_baostock_fallback(ctx, exc)
+            if stale == 2:
+                return 2
+        else:
+            # A refusal or an unknown failure must not reach the fallback: it
+            # writes into the same provider the refusal is protecting.
+            logger.critical("data refresh refused; refusing fallback writes: %s", exc, exc_info=True)
+            record_run(ctx.conn, ctx.trade_date, "error")
+            _close_pipeline_run(ctx, "error", f"data refresh refused: {exc}")
+            ctx.conn.commit()
             return 2
     if stale == 1:
         record_run(ctx.conn, ctx.trade_date, "skipped_stale")
@@ -951,6 +985,7 @@ sys.stdout = open(os.devnull, 'w')
 bs.login()
 sys.stdout.close()
 sys.stdout = _orig
+
 
 def _query_one(sym):
     code = sym.lower()

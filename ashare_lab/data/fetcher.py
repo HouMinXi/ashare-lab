@@ -160,7 +160,7 @@ def _apply_store_basis(
     from ashare_lab.data.store_state import calendar, feature_dir, last_state
     from ashare_lab.data.update import DEFAULT_PROVIDER_URI
 
-    uri = Path(provider_uri) if provider_uri is not None else DEFAULT_PROVIDER_URI
+    uri = Path(provider_uri).expanduser() if provider_uri is not None else DEFAULT_PROVIDER_URI
     out: dict[str, pd.DataFrame] = {}
     returns: dict[str, float] = {}
     skipped: list[str] = []

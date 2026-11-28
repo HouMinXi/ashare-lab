@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv as csv_mod
 import datetime as dt
 import logging
+import math
 import os
 import socket
 import struct
@@ -81,21 +82,30 @@ def _qlib_to_bs(qlib_code: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _store_root(provider_uri: Path) -> Path:
+    """Expand a store path once so readers and the write guard agree on it."""
+    return Path(provider_uri).expanduser()
+
+
 def _calendar_dates(provider_uri: Path) -> set[str]:
     """Return all YYYY-MM-DD dates present in the qlib calendar file."""
+    provider_uri = _store_root(provider_uri)
     cal = provider_uri / "calendars" / "day.txt"
-    if not cal.exists():
+    if not _require_regular_file(cal, "calendar"):
         return set()
     return {line.strip() for line in cal.read_text().splitlines() if line.strip()}
 
 
 def _all_instruments(provider_uri: Path) -> list[str]:
     """Collect all unique qlib-format symbols from ``instruments/*.txt``."""
+    provider_uri = _store_root(provider_uri)
     inst_dir = provider_uri / "instruments"
     if not inst_dir.exists():
         return []
     seen: set[str] = set()
     for f in inst_dir.glob("*.txt"):
+        if not _require_regular_file(f, "instrument file"):
+            continue
         for line in f.read_text().splitlines():
             parts = line.strip().split()
             if parts:
@@ -118,6 +128,7 @@ def find_missing_dates(
     Returns:
         Sorted list of YYYY-MM-DD strings for missing trading days.
     """
+    provider_uri = _store_root(provider_uri)
     existing = _calendar_dates(provider_uri)
     start = dt.date.fromisoformat(from_date)
     end = dt.date.fromisoformat(to_date)
@@ -400,6 +411,8 @@ def _extend_instrument_end_dates(
     Applies to all instrument files (all.txt + index membership files).
     """
     for inst_file in sorted(inst_dir.glob("*.txt")):
+        # _extend_open_rows_in_file refuses a link or a special file before it
+        # reads anything, so a replaced link cannot be silently swapped out.
         _extend_open_rows_in_file(inst_file, traded_syms, latest)
 
 
@@ -415,7 +428,7 @@ def _extend_open_rows_in_file(
     Empty end_date means "still active" in qlib convention and is
     treated as an open interval -- also extended.
     """
-    if not inst_file.exists():
+    if not _require_regular_file(inst_file, "instrument file"):
         return
     lines = inst_file.read_text(encoding="utf-8").splitlines()
     # Pass 1: find max_end (ignoring empty end dates).
@@ -480,7 +493,7 @@ def check_index_membership(
     existing fallback failure path).
     """
     index_file = inst_dir / f"{index}.txt"
-    if not index_file.exists():
+    if not _require_regular_file(index_file, "instrument file"):
         log.debug("membership gate: %s not found, skipping", index_file.name)
         return
 
@@ -561,20 +574,71 @@ def _bin_next_slot(bin_path: Path) -> int | None:
         The index, or None when the file is absent or too short to carry a
         header.
     """
+    if bin_path.is_symlink() or (bin_path.exists() and not bin_path.is_file()):
+        # A fifo beside the data would hang the append and a link would redirect
+        # it; only a regular file holds qlib points.
+        raise RuntimeError(f"refusing to append through a non-regular bin file: {bin_path}")
     if not bin_path.exists():
         return None
     raw = bin_path.read_bytes()
-    if len(raw) < 4:
+    if not raw:
         return None
+    if len(raw) < 4:
+        # A body shorter than the header is an interrupted first write; treating
+        # it as absent would skip this field forever without an error.
+        raise RuntimeError(f"truncated feature file: {bin_path}")
     if (len(raw) - 4) % 4:
         # An interrupted append left a partial float. Rounding the slot down
         # would file the next row over the fragment and misalign the series.
         raise RuntimeError(f"truncated feature file: {bin_path}")
-    start = int(struct.unpack("<f", raw[:4])[0])
+    header = struct.unpack("<f", raw[:4])[0]
+    if not math.isfinite(header) or header < 0:
+        # A negative or NaN first slot is the residue of a bad write; appending
+        # behind it would file today's row at a position no reader accepts.
+        raise RuntimeError(f"invalid bin header: {bin_path}")
+    start = int(header)
     return start + (len(raw) - 4) // 4
 
 
 def _dump_bin_update(csv_dir: Path, provider_uri: Path) -> None:
+    """Update the provider in place under the same lock and state check as a swap."""
+    from ashare_lab.data.update import provider_write_guard
+
+    with provider_write_guard(Path(provider_uri)) as guarded:
+        _dump_bin_update_locked(csv_dir, guarded)
+
+
+def _require_regular_file(path: Path, what: str) -> bool:
+    """False when the file is absent; raise when it is a link or a special file.
+
+    A fifo at one of these paths blocks the refresh forever and a link moves
+    the read (or the rewrite) out from under the store, so neither is a state
+    the caller can proceed from.
+    """
+    for component in (path, path.parent):
+        if component.is_symlink():
+            raise RuntimeError(f"refusing to read a non-regular {what}: {component}")
+    if not path.exists():
+        return False
+    if not path.is_file():
+        raise RuntimeError(f"refusing to read a non-regular {what}: {path}")
+    return True
+
+
+def _require_inside_store(root, *targets) -> None:
+    """Refuse to write through a path that resolves out of the provider store."""
+    root = Path(root).expanduser()
+    if root.is_symlink():
+        # Resolving a swapped-in link would place the "store" outside itself and
+        # let every check below pass; the guard validated a directory.
+        raise RuntimeError(f"refusing to write through a linked provider store: {root}")
+    root = root.resolve()
+    for target in targets:
+        if not Path(target).resolve().is_relative_to(root):
+            raise RuntimeError(f"refusing to write outside the provider store: {target}")
+
+
+def _dump_bin_update_locked(csv_dir: Path, provider_uri: Path) -> None:
     """Append daily CSV data to qlib binary feature files.
 
     Directly writes little-endian float32 values into the binary store,
@@ -593,11 +657,41 @@ def _dump_bin_update(csv_dir: Path, provider_uri: Path) -> None:
     cal_path = provider_uri / "calendars" / "day.txt"
     inst_dir = provider_uri / "instruments"
 
+    # A symlinked calendars/, features/ or instruments/ would send this write
+    # outside the guarded tree, where no lock covers it.
+    _require_inside_store(provider_uri, cal_path, inst_dir, feat_dir)
+    if feat_dir.is_symlink():
+        # A linked features/ moves every series somewhere else while the
+        # containment check still passes when the target is in the store.
+        raise RuntimeError(f"refusing to write through a linked feature root: {feat_dir}")
     csv_files = list(csv_dir.glob("*.csv"))
     if not csv_files:
         raise RuntimeError(f"no CSV files in {csv_dir}")
 
     fields = [c for c in _CSV_COLUMNS if c != "date"]
+
+    # Everything this call may rewrite is checked before the first byte: a
+    # refusal halfway through would leave earlier symbols advanced and the
+    # calendar short, and the instrument pass may run without any new date.
+    for inst_file in sorted(inst_dir.glob("*.txt")):
+        _require_regular_file(inst_file, "instrument file")
+    for csv_file in csv_files:
+        sym_dir = _feature_dir(feat_dir, csv_file.stem)
+        if sym_dir.is_symlink():
+            # A link to another symbol's directory would take this symbol's
+            # rows and file them under that one's name.
+            raise RuntimeError(f"refusing to write through a linked feature directory: {sym_dir}")
+        if not sym_dir.exists():
+            continue
+        for field in fields:
+            bin_path = sym_dir / f"{field}.day.bin"
+            if bin_path.is_symlink() or (bin_path.exists() and not bin_path.is_file()):
+                raise RuntimeError(f"refusing to append through a non-regular bin file: {bin_path}")
+            if bin_path.exists():
+                # One rule, the one the append itself uses: a body that is not
+                # whole float32s or a bad first slot is refused here rather
+                # than after the symbols before it were already written.
+                _bin_next_slot(bin_path)
 
     # Discover new dates from one sample CSV (all share the same dates).
     with open(csv_files[0], encoding="utf-8") as f:
@@ -605,7 +699,7 @@ def _dump_bin_update(csv_dir: Path, provider_uri: Path) -> None:
 
     # Append missing dates to calendar.
     calendar: list[str] = []
-    if cal_path.exists():
+    if _require_regular_file(cal_path, "calendar"):
         # positions here must line up with the ones qlib built, and
         # qlib skips blank lines
         calendar = [
@@ -659,6 +753,12 @@ def _dump_bin_update(csv_dir: Path, provider_uri: Path) -> None:
             # written for it, so its instrument end date must not move either.
             continue
         traded_syms.add(sym.upper())
+        # Resolving every bin path cost tens of microseconds per field; the
+        # directory check plus the non-regular check below cover the same
+        # escapes, because a bin link is refused as a non-regular file.
+        _require_inside_store(provider_uri, sym_dir)
+        if feat_dir.is_symlink() or sym_dir.is_symlink():
+            raise RuntimeError(f"refusing to write through a linked feature directory: {sym_dir}")
 
         with open(csv_file, encoding="utf-8") as f:
             rows = sorted(csv_mod.DictReader(f), key=lambda r: r["date"])
@@ -713,6 +813,9 @@ def _dump_bin_update(csv_dir: Path, provider_uri: Path) -> None:
         raise RuntimeError("no instruments updated (feature dirs missing?)")
 
     if dates_to_add:
+        # Checked again here: the pre-scan result is a promise about the file
+        # this append is about to change, not about its state minutes ago.
+        _require_regular_file(cal_path, "calendar")
         with open(cal_path, "a", encoding="utf-8") as f:
             for d in dates_to_add:
                 f.write(d + "\n")
@@ -769,6 +872,7 @@ def gap_fill(
         RuntimeError: no instruments found, baostock login fails, or
                       dump_bin update fails.
     """
+    provider_uri = _store_root(provider_uri)
     from ashare_lab.config import load_config
 
     cfg = load_config()
@@ -861,6 +965,7 @@ def backfill_missing_dates(
 
     Returns the dates that were filled.
     """
+    provider_uri = _store_root(provider_uri)
     from ashare_lab.data.fetcher import fetch_today_data
 
     missing = find_missing_dates(start.isoformat(), end.isoformat(), provider_uri)
@@ -882,15 +987,22 @@ def backfill_missing_dates(
 
     cal_path = provider_uri / "calendars" / "day.txt"
     if cal_path.exists():
-        dates = sorted({ln.strip() for ln in cal_path.read_text(encoding="utf-8").splitlines() if ln.strip()})
-        fd, tmp_path = tempfile.mkstemp(dir=cal_path.parent, suffix=".tmp")
-        try:
-            os.close(fd)
-            Path(tmp_path).write_text("\n".join(dates) + "\n", encoding="utf-8")
-            os.replace(tmp_path, cal_path)
-        except Exception:
-            Path(tmp_path).unlink(missing_ok=True)
-            raise
+        from ashare_lab.data.update import provider_write_guard
+
+        with provider_write_guard(Path(provider_uri)) as guarded:
+            cal_path = guarded / "calendars" / "day.txt"
+            _require_inside_store(guarded, cal_path)
+            if not _require_regular_file(cal_path, "calendar"):
+                return filled
+            dates = sorted({ln.strip() for ln in cal_path.read_text(encoding="utf-8").splitlines() if ln.strip()})
+            fd, tmp_path = tempfile.mkstemp(dir=cal_path.parent, suffix=".tmp")
+            try:
+                os.close(fd)
+                Path(tmp_path).write_text("\n".join(dates) + "\n", encoding="utf-8")
+                os.replace(tmp_path, cal_path)
+            except Exception:
+                Path(tmp_path).unlink(missing_ok=True)
+                raise
     return filled
 
 
@@ -904,8 +1016,9 @@ def _instrument_end_dates(provider_uri: Path = DEFAULT_PROVIDER_URI) -> dict[str
         Mapping of symbol to its last stored date, empty when the file is
         absent.
     """
+    provider_uri = _store_root(provider_uri)
     path = Path(provider_uri) / "instruments" / "all.txt"
-    if not path.exists():
+    if not _require_regular_file(path, "instrument file"):
         return {}
     out: dict[str, str] = {}
     for line in path.read_text().splitlines():
@@ -933,6 +1046,7 @@ def backfill_stale_indexes(
     Returns:
         Symbols that were written, empty when every index is current.
     """
+    provider_uri = _store_root(provider_uri)
     root = Path(provider_uri)
     end_dates = _instrument_end_dates(root)
     target = str(trade_date)
