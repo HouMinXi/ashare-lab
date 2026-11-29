@@ -13,7 +13,10 @@ to a pre-planted mock without touching the real qlib files.
 from __future__ import annotations
 
 import json
+import os
 import sys
+from datetime import datetime
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock
 
@@ -781,3 +784,100 @@ def test_gate_callsite_uses_meta_json(monkeypatch, tmp_path):
     # present, train_date otherwise -- so both readings start with "meta.json".
     assert sidecar["model_age_source"].startswith("meta.json")
     assert sidecar["model_train_date"] == fresh
+
+
+def test_isolated_dirs_leave_the_default_locations_untouched(
+    monkeypatch, tmp_path
+):
+    """An explicit model directory and output directory stay off the defaults.
+
+    The replay of 2026-10-19 needs this: the live models directory now points
+    at a different model, and the live predictions directory must not gain a
+    file from a historical rerun. Dropping either argument must fail here.
+    """
+    trade_date = "2021-12-01"
+    pred_df = _make_pred_df(trade_date)
+    _apply_patches(monkeypatch, tmp_path, pred_df=pred_df)
+
+    isolated_models = tmp_path / "isolated-models"
+    isolated_models.mkdir()
+    (isolated_models / "w1.pt").write_bytes(b"isolated-model")
+    isolated_out = tmp_path / "isolated-predictions"
+
+    from ashare_lab.research.predict import predict_for_date
+
+    out = predict_for_date(
+        trade_date,
+        models_dir=isolated_models,
+        predictions_dir=isolated_out,
+    )
+
+    assert out == isolated_out / f"{trade_date}.parquet"
+    assert out.exists()
+    assert (isolated_out / "diversity_history.json").exists()
+    assert not (tmp_path / "predictions").exists()
+    loaded = sys.modules["torch"].load.call_args.args[0]
+    assert Path(loaded) == isolated_models / "w1.pt"
+
+
+def test_a_blank_directory_and_a_tilde_do_not_escape(
+    monkeypatch, tmp_path
+):
+    """A blank value falls back to the default, and ~ is the home directory.
+
+    Path(\"\") is the current directory and Path(\"~\") is a literal tilde, so a
+    caller passing either writes somewhere they did not name. Both must fail
+    here until the value is normalised before use.
+    """
+    trade_date = "2021-12-01"
+    pred_df = _make_pred_df(trade_date)
+    _apply_patches(monkeypatch, tmp_path, pred_df=pred_df)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    from ashare_lab.research.predict import predict_for_date
+
+    blank = predict_for_date(trade_date, predictions_dir="")
+    assert blank.parent == tmp_path / "predictions"
+
+    tilde = predict_for_date(trade_date, predictions_dir="~/replay-out")
+    assert tilde.parent == home / "replay-out"
+
+
+def test_a_replay_does_not_page_about_an_old_model(monkeypatch, tmp_path):
+    """Replaying a past date with its own model must not raise a stale alert.
+
+    The model was current on the day being replayed. Ageing it against today
+    pages the on-call channel for a research run.
+    """
+    trade_date = "2021-12-01"
+    pred_df = _make_pred_df(trade_date)
+    _apply_patches(monkeypatch, tmp_path, pred_df=pred_df)
+    from ashare_lab.research import predict as predict_module
+    from ashare_lab.research.model_meta import write_model_meta
+
+    sent = []
+    monkeypatch.setattr(
+        predict_module, "_send_alert", lambda text: sent.append(text)
+    )
+
+    write_model_meta(tmp_path / "models" / "w1.pt", trade_date, "w1")
+    meta_path = tmp_path / "models" / "w1.meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["trained_at"] = trade_date + "T09:00:00+08:00"
+    meta_path.write_text(json.dumps(meta))
+    predict_module.predict_for_date(trade_date)
+    assert sent == []
+
+    # A model with no sidecar is aged from its file time. That time is the day
+    # being replayed, so it is not stale either. Both sidecars go: the reader
+    # falls back from the window file to the shared meta.json.
+    meta_path.unlink()
+    (tmp_path / "models" / "meta.json").unlink()
+    stale = tmp_path / "models" / "w1.pt"
+    stamp = datetime.fromisoformat(trade_date + "T09:00:00+00:00").timestamp()
+    os.utime(stale, (stamp, stamp))
+    sent.clear()
+    predict_module.predict_for_date(trade_date)
+    assert sent == []
