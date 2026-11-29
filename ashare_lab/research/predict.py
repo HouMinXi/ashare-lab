@@ -20,9 +20,8 @@ import filecmp
 import json
 import logging
 import math
-import time
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -320,7 +319,8 @@ def _model_age_days(
                 return float((today - date.fromisoformat(str(train_date))).days), "meta.json(train_date)"
             except ValueError:
                 pass
-    age = (time.time() - model_path.stat().st_mtime) / 86400
+    as_of = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc)
+    age = (as_of.timestamp() - model_path.stat().st_mtime) / 86400
     return age, f"mtime-fallback({meta_reason})" if meta_reason else "mtime-fallback"
 
 
@@ -451,6 +451,8 @@ def predict_for_date(
     trade_date: str,
     model_path: Path | None = None,
     provider_uri: str | None = None,
+    models_dir: Path | str | None = None,
+    predictions_dir: Path | str | None = None,
 ) -> Path:
     """Run TRA inference for one trade_date, blend, write prediction file.
 
@@ -469,6 +471,13 @@ def predict_for_date(
             DEFAULT_PROVIDER_URI (~/.qlib/qlib_data/cn_data). Pass
             the GPU path (H:/.qlib/qlib_data/cn_data) when running
             on the Windows training host.
+        models_dir: Directory holding the .pt files. When None, uses
+            the configured models directory. A historical replay passes
+            its own copy so the live directory is not read.
+        predictions_dir: Directory receiving the parquet and sidecar.
+            When None, uses the configured predictions directory. A
+            historical replay passes its own copy so the live directory
+            is not written.
 
     Returns:
         Path to the written parquet file.
@@ -494,9 +503,23 @@ def predict_for_date(
     from ashare_lab.research.smoke_test import get_all_windows
     from ashare_lab.research.train import ALPHA158_WARMUP_START
 
+    def _named_dir(value: Path | str | None, fallback: Path) -> Path:
+        # A blank value is "not given", matching the command line. ~ is the
+        # caller's home directory, not a directory literally named tilde.
+        if value is None or not str(value).strip():
+            return fallback
+        return Path(str(value).strip()).expanduser()
+
+    chosen_models = _named_dir(models_dir, MODELS_DIR)
+    chosen_predictions = _named_dir(predictions_dir, PREDICTIONS_DIR)
+    # The diversity history is written before the parquet, and a missing parent
+    # is swallowed. A replay names a directory that does not exist yet, so the
+    # directory has to be there before the first write.
+    chosen_predictions.mkdir(parents=True, exist_ok=True)
+
     # -- 1. Window selection (resolves both window dict and model path) ----
     model_path, window = _resolve_model_path(
-        trade_date, model_path, get_all_windows(), load_config(), MODELS_DIR,
+        trade_date, model_path, get_all_windows(), load_config(), chosen_models,
     )
     window_id = window["window_id"]
 
@@ -504,10 +527,12 @@ def predict_for_date(
     from ashare_lab.research.model_meta import read_model_meta
 
     model_meta, meta_reason = read_model_meta(model_path)
-    # fixed +08:00 offset, no tzdata dependency (works on hosts without IANA data)
-    today = datetime.now(timezone(timedelta(hours=8))).date()
+    # Age the model against the day being predicted. A replay of a past date
+    # uses the model that was current then; measuring it against today would
+    # page the on-call channel for a research run.
+    as_of = date.fromisoformat(trade_date)
     model_age_days, age_source = _model_age_days(
-        model_meta, model_path, today, meta_reason
+        model_meta, model_path, as_of, meta_reason
     )
     if model_age_days > _MODEL_STALE_DAYS:
         pinned = _LAST_RESOLUTION["deliberate"]
@@ -624,7 +649,7 @@ def predict_for_date(
     # -- 8b. Score diversity gate (Phase 9 -- 09-04) ------------------------
     # Check for model collapse: all-identical or near-zero variance scores.
     # Tier 1 failure refuses parquet write entirely.
-    diversity_history_path = PREDICTIONS_DIR / "diversity_history.json"
+    diversity_history_path = chosen_predictions / "diversity_history.json"
     diversity = check_score_diversity(
         day.to_numpy(dtype=float), diversity_history_path,
     )
@@ -701,8 +726,7 @@ def predict_for_date(
         ic_value = None
 
     # -- 10. Write parquet + provenance sidecar ----------------------------
-    PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
-    out = PREDICTIONS_DIR / f"{trade_date}.parquet"
+    out = chosen_predictions / f"{trade_date}.parquet"
     df.to_parquet(out, index=False)
 
     sidecar = {
@@ -718,7 +742,7 @@ def predict_for_date(
     }
     if model_meta is not None and "train_date" in model_meta:
         sidecar["model_train_date"] = model_meta["train_date"]
-    meta_path = PREDICTIONS_DIR / f"{trade_date}.meta.json"
+    meta_path = chosen_predictions / f"{trade_date}.meta.json"
     meta_path.write_text(json.dumps(sidecar, indent=2))
 
     log.info(
@@ -746,8 +770,23 @@ if __name__ == "__main__":
         default=None,
         help="qlib data directory (default: ~/.qlib/qlib_data/cn_data)",
     )
+    parser.add_argument(
+        "--models-dir",
+        default=None,
+        help="directory holding the .pt files (default: the configured models directory)",
+    )
+    parser.add_argument(
+        "--predictions-dir",
+        default=None,
+        help="directory receiving the parquet (default: the configured predictions directory)",
+    )
     args = parser.parse_args()
-    predict_for_date(args.date, provider_uri=args.provider_uri)
+    predict_for_date(
+        args.date,
+        provider_uri=args.provider_uri,
+        models_dir=args.models_dir,
+        predictions_dir=args.predictions_dir,
+    )
 
     # Ensure GPU memory is released before process exits.
     # Windows CUDA driver may not reclaim VRAM promptly without this
